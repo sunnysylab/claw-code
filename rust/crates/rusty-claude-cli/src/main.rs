@@ -1986,9 +1986,16 @@ fn resolve_model_alias_with_config(model: &str) -> String {
     resolve_model_alias(trimmed).to_string()
 }
 
-/// Validate model syntax at parse time.
-/// Accepts: known aliases (opus, sonnet, haiku) or provider/model pattern.
-/// Rejects: empty, whitespace-only, strings with spaces, or invalid chars.
+/// Validate model syntax at parse time. Callers should resolve model aliases
+/// (e.g. "opus" → "anthropic/claude-opus-4-6") before calling this function;
+/// otherwise an alias may be treated as a bare model id (when OPENAI_BASE_URL is set).
+/// Accepts: `provider/model` format (e.g. "anthropic/claude-opus-4-6"),
+/// or bare model names when `OPENAI_BASE_URL` is set to any non-empty value
+/// (for local and custom OpenAI-compatible providers like Ollama, LM Studio,
+/// vLLM, or any corporate LLM API that does not use the provider/model
+/// convention — e.g. "qwen2.5-coder:7b").
+/// Rejects: empty or whitespace-only strings, strings containing spaces,
+/// and bare model names when no `OPENAI_BASE_URL` is configured.
 fn validate_model_syntax(model: &str) -> Result<(), String> {
     let trimmed = model.trim();
     if trimmed.is_empty() {
@@ -2004,6 +2011,18 @@ fn validate_model_syntax(model: &str) -> Result<(), String> {
     // Check provider/model format: provider_id/model_id
     let parts: Vec<&str> = trimmed.split('/').collect();
     if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() {
+        // When OPENAI_BASE_URL is set (to any non-empty value), allow bare
+        // model names (e.g. "qwen2.5-coder:7b", "llama3:8b") that don't
+        // follow the provider/model convention.  This covers local providers
+        // (Ollama, LM Studio, vLLM) as well as corporate LLM APIs and any
+        // other custom OpenAI-compatible endpoint that uses bare model IDs.
+        if parts.len() == 1 {
+            if let Ok(base_url) = std::env::var("OPENAI_BASE_URL") {
+                if !base_url.trim().is_empty() {
+                    return Ok(());
+                }
+            }
+        }
         // #154: hint if the model looks like it belongs to a different provider
         let mut err_msg = format!(
             "invalid model syntax: '{}'.\nExpected provider/model (e.g., anthropic/claude-opus-4-7)",
@@ -11486,6 +11505,15 @@ fn print_help(output_format: CliOutputFormat) -> Result<(), Box<dyn std::error::
 }
 
 #[cfg(test)]
+fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+    use std::sync::{Mutex, OnceLock};
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(test)]
 mod tests {
     use super::{
         acp_status_json, build_runtime_plugin_state_with_loader, build_runtime_with_plugin_state,
@@ -11771,11 +11799,8 @@ mod tests {
         );
     }
 
-    fn env_lock() -> MutexGuard<'static, ()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+        super::env_lock()
     }
 
     fn with_current_dir<T>(cwd: &Path, f: impl FnOnce() -> T) -> T {
@@ -16611,7 +16636,37 @@ mod dump_manifests_tests {
 
 #[cfg(test)]
 mod alias_resolution_tests {
-    use super::{resolve_model_alias_with_config, validate_model_syntax};
+    use std::ffi::OsString;
+
+    use super::{env_lock, resolve_model_alias_with_config, validate_model_syntax};
+
+    struct ScopedEnvVar {
+        key: &'static str,
+        previous: Option<OsString>,
+    }
+
+    impl ScopedEnvVar {
+        fn set(key: &'static str, value: &str) -> Self {
+            let previous = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, previous }
+        }
+
+        fn remove(key: &'static str) -> Self {
+            let previous = std::env::var_os(key);
+            std::env::remove_var(key);
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for ScopedEnvVar {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
 
     #[test]
     fn test_alias_resolution_builtin() {
@@ -16632,6 +16687,9 @@ mod alias_resolution_tests {
 
     #[test]
     fn test_alias_resolution_syntax_validation() {
+        let _guard = env_lock();
+        let _url = ScopedEnvVar::remove("OPENAI_BASE_URL");
+
         // Resolved aliases should pass syntax validation
         let resolved = resolve_model_alias_with_config("opus");
         assert!(validate_model_syntax(&resolved).is_ok());
@@ -16642,6 +16700,9 @@ mod alias_resolution_tests {
 
     #[test]
     fn test_unknown_alias_fails_validation() {
+        let _guard = env_lock();
+        let _url = ScopedEnvVar::remove("OPENAI_BASE_URL");
+
         // Unknown aliases resolve to themselves
         let resolved = resolve_model_alias_with_config("unknown-alias");
         assert_eq!(resolved, "unknown-alias");
@@ -16654,9 +16715,64 @@ mod alias_resolution_tests {
 
     #[test]
     fn test_direct_provider_model_passes() {
+        let _guard = env_lock();
+        let _url = ScopedEnvVar::remove("OPENAI_BASE_URL");
+
         // Direct provider/model strings should remain unchanged and pass
         let model = "openai/gpt-4o";
         assert_eq!(resolve_model_alias_with_config(model), model);
         assert!(validate_model_syntax(model).is_ok());
+    }
+
+    #[test]
+    fn test_bare_model_name_passes_when_openai_base_url_set() {
+        // Issue #3123: Ollama-style bare model names (no provider/ prefix)
+        // should pass validation when OPENAI_BASE_URL is set to any non-empty
+        // value — including local, private-network, and corporate endpoints.
+        let _guard = env_lock();
+        let _url = ScopedEnvVar::set("OPENAI_BASE_URL", "http://localhost:11434/v1");
+        assert!(validate_model_syntax("qwen2.5-coder:7b").is_ok());
+        assert!(validate_model_syntax("llama3:8b").is_ok());
+        assert!(validate_model_syntax("mistral").is_ok());
+    }
+
+    #[test]
+    fn test_bare_model_name_passes_for_any_custom_openai_base_url() {
+        // Bare model names should be allowed for any custom OPENAI_BASE_URL,
+        // not just loopback addresses. Corporate LLM APIs, private-network
+        // endpoints (e.g. DGX Spark), and scheme-less URLs all qualify.
+        let _guard = env_lock();
+
+        // Non-local gateway: bare names now allowed
+        let _url = ScopedEnvVar::set("OPENAI_BASE_URL", "https://openrouter.ai/api/v1");
+        assert!(validate_model_syntax("mistral").is_ok());
+        assert!(validate_model_syntax("qwen2.5-coder:7b").is_ok());
+        drop(_url);
+
+        // Private-network inference server
+        let _url = ScopedEnvVar::set("OPENAI_BASE_URL", "http://192.168.1.100:11434/v1");
+        assert!(validate_model_syntax("llama3:8b").is_ok());
+        drop(_url);
+
+        // Scheme-less input
+        let _url = ScopedEnvVar::set("OPENAI_BASE_URL", "localhost:11434/v1");
+        assert!(validate_model_syntax("mistral").is_ok());
+    }
+
+    #[test]
+    fn test_bare_model_name_rejected_when_no_openai_base_url() {
+        // Bare model names should be rejected when no OPENAI_BASE_URL is set,
+        // since the default Anthropic endpoint requires provider/model format.
+        let _guard = env_lock();
+        let _url = ScopedEnvVar::remove("OPENAI_BASE_URL");
+        assert!(validate_model_syntax("mistral").is_err());
+        assert!(validate_model_syntax("qwen2.5-coder:7b").is_err());
+    }
+
+    #[test]
+    fn test_bare_model_name_passes_for_127_0_0_1() {
+        let _guard = env_lock();
+        let _url = ScopedEnvVar::set("OPENAI_BASE_URL", "http://127.0.0.1:11434/v1");
+        assert!(validate_model_syntax("llama3:8b").is_ok());
     }
 }

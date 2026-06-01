@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
+use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -932,6 +933,86 @@ fn strip_routing_prefix(model: &str) -> &str {
     }
 }
 
+/// Normalize a base URL for comparison purposes.
+///
+/// Strips any trailing slashes and a trailing `/chat/completions` path
+/// component so that the following variants are all treated as equivalent:
+/// - `https://api.openai.com/v1`
+/// - `https://api.openai.com/v1/`
+/// - `https://api.openai.com/v1/chat/completions`
+fn normalize_base_url(url: &str) -> &str {
+    let url = url.trim_end_matches('/');
+    url.strip_suffix("/chat/completions")
+        .map(|s| s.trim_end_matches('/'))
+        .unwrap_or(url)
+}
+
+/// Extract the host (without port) from a URL string.
+/// Supports URLs with or without a scheme (e.g. both `http://localhost:11434/v1`
+/// and `localhost:11434/v1` are handled correctly).
+/// Returns an empty string if no authority/host segment can be extracted.
+fn url_host(url: &str) -> &str {
+    // Strip scheme ("https://", "http://", etc.) if present; otherwise treat
+    // the whole string as authority+path (scheme-less input like "localhost:11434/v1").
+    let rest = match url.split_once("://") {
+        Some((_, r)) => r,
+        None => url,
+    };
+    // Isolate the authority (before the first '/', '?', or '#')
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    // Strip optional userinfo (e.g. "user:pass@" in "user:pass@localhost:11434")
+    let authority = match authority.rsplit_once('@') {
+        Some((_, host_port)) => host_port,
+        None => authority,
+    };
+    if authority.starts_with('[') {
+        // IPv6 literal: host is between '[' and ']'
+        authority
+            .split(']')
+            .next()
+            .unwrap_or("")
+            .trim_start_matches('[')
+    } else {
+        // IPv4 or hostname: strip optional port
+        authority.split(':').next().unwrap_or("")
+    }
+}
+
+/// Returns `true` if the given URL points to a loopback or RFC 1918 private
+/// network host.  Recognised as local:
+///
+/// - `localhost` (case-insensitive)
+/// - Any `127.x.x.x` address (loopback range)
+/// - `::1` (IPv6 loopback)
+/// - `10.x.x.x` (RFC 1918 class A private)
+/// - `172.16.x.x` – `172.31.x.x` (RFC 1918 class B private)
+/// - `192.168.x.x` (RFC 1918 class C private)
+///
+/// Accepts scheme-less inputs (e.g. `localhost:11434/v1`).
+pub fn is_local_url(url: &str) -> bool {
+    let host = url_host(url.trim());
+    if host.eq_ignore_ascii_case("localhost") || host == "::1" {
+        return true;
+    }
+    is_local_ipv4(host)
+}
+
+/// Returns `true` for IPv4 addresses in the loopback (127/8) or RFC 1918
+/// private ranges.
+fn is_local_ipv4(host: &str) -> bool {
+    let Ok(addr) = host.parse::<Ipv4Addr>() else {
+        return false;
+    };
+    let [a, b, ..] = addr.octets();
+    match a {
+        127 => true,                   // 127.0.0.0/8 loopback
+        10 => true,                    // 10.0.0.0/8 private
+        172 => (16..=31).contains(&b), // 172.16.0.0/12 private
+        192 => b == 168,               // 192.168.0.0/16 private
+        _ => false,
+    }
+}
+
 fn wire_model_for_base_url<'a>(
     model: &'a str,
     config: OpenAiCompatConfig,
@@ -944,21 +1025,22 @@ fn wire_model_for_base_url<'a>(
     let lowered_prefix = prefix.to_ascii_lowercase();
 
     if lowered_prefix == "openai" {
-        let trimmed_base_url = base_url.trim_end_matches('/');
-        let default_openai = DEFAULT_OPENAI_BASE_URL.trim_end_matches('/');
-        if matches!(
-            lowered_prefix.as_str(),
-            "xai" | "grok" | "kimi" | "gemini" | "gemma"
-        ) {
+        // The `openai/` prefix is a claw-code routing hint. Whether to strip it
+        // depends on the target endpoint:
+        //
+        // - Default OpenAI endpoint: strip (it is only a routing prefix here).
+        // - Local endpoints (loopback or RFC 1918, e.g. Ollama, LM Studio,
+        //   vLLM on a local/private network): strip because these servers
+        //   use bare model names.
+        // - Custom non-local endpoints (OpenRouter, other gateways): preserve
+        //   the full slug so the gateway receives the model ID it expects
+        //   (e.g. `openai/gpt-4.1-mini` for OpenRouter).
+        let is_default_url = normalize_base_url(base_url)
+            .eq_ignore_ascii_case(normalize_base_url(config.default_base_url));
+        if is_default_url || is_local_url(base_url) {
             return Cow::Borrowed(&model[pos + 1..]);
         }
-        if config.provider_name == "OpenAI" && trimmed_base_url != default_openai {
-            // Only preserve the full slug if it's NOT a model we want to strip
-            if !model.contains("gemini") && !model.contains("gemma") {
-                return Cow::Borrowed(model);
-            }
-        }
-        return Cow::Borrowed(&model[pos + 1..]);
+        return Cow::Borrowed(model);
     }
 
     if matches!(lowered_prefix.as_str(), "xai" | "grok" | "qwen" | "kimi") {
@@ -2729,5 +2811,178 @@ mod tests {
         assert_eq!(super::strip_routing_prefix("kimi/kimi-k2.5"), "kimi-k2.5");
         assert_eq!(super::strip_routing_prefix("kimi-k2.5"), "kimi-k2.5"); // no prefix, unchanged
         assert_eq!(super::strip_routing_prefix("kimi/kimi-k1.5"), "kimi-k1.5");
+    }
+
+    #[test]
+    fn wire_model_strips_for_default_and_local_preserves_for_non_local_gateways() {
+        // Issue #3123: Ollama models with openai/ prefix should have prefix
+        // stripped for the default OpenAI endpoint and for known-local endpoints
+        // (loopback or RFC 1918 private IPs), but preserved for custom non-local
+        // gateways (e.g. OpenRouter).
+        use std::borrow::Cow;
+        let ollama_url = "http://localhost:11434/v1";
+        let openrouter_url = "https://openrouter.ai/api/v1";
+        let config = super::OpenAiCompatConfig::openai();
+
+        // openai/ prefix stripped for known-local URL (Ollama)
+        assert_eq!(
+            super::wire_model_for_base_url("openai/qwen2.5-coder:7b", config, ollama_url),
+            Cow::Borrowed("qwen2.5-coder:7b")
+        );
+
+        // openai/ prefix stripped for 127.0.0.1
+        assert_eq!(
+            super::wire_model_for_base_url("openai/llama3.2", config, "http://127.0.0.1:11434/v1"),
+            Cow::Borrowed("llama3.2")
+        );
+
+        // openai/ prefix stripped for IPv6 loopback
+        assert_eq!(
+            super::wire_model_for_base_url("openai/llama3.2", config, "http://[::1]:11434/v1"),
+            Cow::Borrowed("llama3.2")
+        );
+
+        // openai/ prefix stripped for default OpenAI URL
+        assert_eq!(
+            super::wire_model_for_base_url("openai/gpt-4o", config, super::DEFAULT_OPENAI_BASE_URL),
+            Cow::Borrowed("gpt-4o")
+        );
+
+        // openai/ prefix preserved for custom non-local gateway (OpenRouter)
+        assert_eq!(
+            super::wire_model_for_base_url("openai/gpt-4.1-mini", config, openrouter_url),
+            Cow::Borrowed("openai/gpt-4.1-mini")
+        );
+
+        // openai/ prefix preserved for a domain that contains "localhost" as a substring
+        // (false-positive guard: must match the host exactly, not via substring)
+        assert_eq!(
+            super::wire_model_for_base_url(
+                "openai/gpt-4.1-mini",
+                config,
+                "https://not-localhost.example.com/v1"
+            ),
+            Cow::Borrowed("openai/gpt-4.1-mini")
+        );
+
+        // Bare model names (no slash) pass through unchanged
+        assert_eq!(
+            super::wire_model_for_base_url("qwen2.5-coder:7b", config, ollama_url),
+            Cow::Borrowed("qwen2.5-coder:7b")
+        );
+
+        // xai/ prefix stripped
+        let xai_config = super::OpenAiCompatConfig::xai();
+        assert_eq!(
+            super::wire_model_for_base_url("xai/grok-3", xai_config, super::DEFAULT_XAI_BASE_URL),
+            Cow::Borrowed("grok-3")
+        );
+
+        // Regression: trailing slash on the default OpenAI URL must still strip openai/
+        assert_eq!(
+            super::wire_model_for_base_url("openai/gpt-4o", config, "https://api.openai.com/v1/"),
+            Cow::Borrowed("gpt-4o")
+        );
+
+        // Regression: full chat/completions path as base URL must still strip openai/
+        assert_eq!(
+            super::wire_model_for_base_url(
+                "openai/gpt-4o",
+                config,
+                "https://api.openai.com/v1/chat/completions"
+            ),
+            Cow::Borrowed("gpt-4o")
+        );
+
+        // Regression: host matching is case-insensitive for default OpenAI URL
+        assert_eq!(
+            super::wire_model_for_base_url("openai/gpt-4o", config, "https://API.OPENAI.COM/v1"),
+            Cow::Borrowed("gpt-4o")
+        );
+
+        // Regression: host matching is case-insensitive for known-local URLs
+        assert_eq!(
+            super::wire_model_for_base_url("openai/llama3.2", config, "http://LOCALHOST:11434/v1"),
+            Cow::Borrowed("llama3.2")
+        );
+
+        // Regression: URLs with userinfo should still be recognized as local
+        assert_eq!(
+            super::wire_model_for_base_url(
+                "openai/llama3.2",
+                config,
+                "http://user:pass@localhost:11434/v1"
+            ),
+            Cow::Borrowed("llama3.2")
+        );
+
+        // Regression: URLs with userinfo for non-local gateways should preserve prefix
+        assert_eq!(
+            super::wire_model_for_base_url(
+                "openai/gpt-4.1-mini",
+                config,
+                "https://user:pass@openrouter.ai/api/v1"
+            ),
+            Cow::Borrowed("openai/gpt-4.1-mini")
+        );
+
+        // Scheme-less input (e.g. OPENAI_BASE_URL=localhost:11434/v1) should be
+        // treated as local and strip the openai/ prefix.
+        assert_eq!(
+            super::wire_model_for_base_url("openai/llama3.2", config, "localhost:11434/v1"),
+            Cow::Borrowed("llama3.2")
+        );
+
+        // RFC 1918 private addresses should be treated as local and strip the prefix.
+        assert_eq!(
+            super::wire_model_for_base_url(
+                "openai/llama3.2",
+                config,
+                "http://192.168.1.100:11434/v1"
+            ),
+            Cow::Borrowed("llama3.2")
+        );
+        assert_eq!(
+            super::wire_model_for_base_url("openai/llama3.2", config, "http://10.0.0.5:11434/v1"),
+            Cow::Borrowed("llama3.2")
+        );
+        assert_eq!(
+            super::wire_model_for_base_url("openai/llama3.2", config, "http://172.20.0.1:11434/v1"),
+            Cow::Borrowed("llama3.2")
+        );
+
+        // 127.x.x.x (all loopback, not just 127.0.0.1) should be treated as local.
+        assert_eq!(
+            super::wire_model_for_base_url("openai/llama3.2", config, "http://127.0.0.2:11434/v1"),
+            Cow::Borrowed("llama3.2")
+        );
+    }
+
+    #[test]
+    fn is_local_url_recognizes_loopback_and_private_ranges() {
+        // Loopback
+        assert!(super::is_local_url("http://localhost:11434/v1"));
+        assert!(super::is_local_url("http://LOCALHOST/v1"));
+        assert!(super::is_local_url("http://127.0.0.1:11434/v1"));
+        assert!(super::is_local_url("http://127.0.0.2/v1"));
+        assert!(super::is_local_url("http://[::1]:11434/v1"));
+        // Scheme-less
+        assert!(super::is_local_url("localhost:11434/v1"));
+        assert!(super::is_local_url("127.0.0.1:11434/v1"));
+        // RFC 1918 private ranges
+        assert!(super::is_local_url("http://10.0.0.5/v1"));
+        assert!(super::is_local_url("http://10.255.255.255/v1"));
+        assert!(super::is_local_url("http://172.16.0.1/v1"));
+        assert!(super::is_local_url("http://172.31.0.1/v1"));
+        assert!(super::is_local_url("http://192.168.1.100/v1"));
+        // Non-local should return false
+        assert!(!super::is_local_url("https://openrouter.ai/api/v1"));
+        assert!(!super::is_local_url("https://api.openai.com/v1"));
+        assert!(!super::is_local_url("http://172.15.0.1/v1")); // just outside 172.16/12
+        assert!(!super::is_local_url("http://172.32.0.1/v1")); // just outside 172.16/12
+        assert!(!super::is_local_url("https://not-localhost.example.com/v1"));
+        // Invalid IPv4-like strings must not produce false positives
+        assert!(!super::is_local_url("http://10.x.y.z/v1"));
+        assert!(!super::is_local_url("http://192.168.x.1/v1"));
     }
 }
